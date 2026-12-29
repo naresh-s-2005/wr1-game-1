@@ -30,8 +30,11 @@ const GAME_CONFIG = Object.freeze({
     },
     physics: {
         gravity: 1450,
-        baseMoveSpeed: 280,
-        baseJumpVelocity: -560
+        maxFallSpeed: 900,
+        baseMoveSpeed: 310,
+        acceleration: 2200,
+        deceleration: 2600,
+        baseJumpVelocity: -620
     },
     assets: {
         backgrounds: {},
@@ -195,6 +198,8 @@ class InputHandler {
     constructor() {
         this.keysDown = new Set();
         this.keysJustPressed = new Set();
+        this.mouseDown = false;
+        this.mouseJustPressed = false;
 
         this._onKeyDown = (e) => {
             if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
@@ -210,8 +215,19 @@ class InputHandler {
             this.keysDown.delete(e.code);
         };
 
+        this._onMouseDown = () => {
+            this.mouseDown = true;
+            this.mouseJustPressed = true;
+        };
+
+        this._onMouseUp = () => {
+            this.mouseDown = false;
+        };
+
         window.addEventListener('keydown', this._onKeyDown);
         window.addEventListener('keyup', this._onKeyUp);
+        window.addEventListener('mousedown', this._onMouseDown);
+        window.addEventListener('mouseup', this._onMouseUp);
     }
 
     isDown(code) {
@@ -224,11 +240,14 @@ class InputHandler {
 
     endFrame() {
         this.keysJustPressed.clear();
+        this.mouseJustPressed = false;
     }
 
     destroy() {
         window.removeEventListener('keydown', this._onKeyDown);
         window.removeEventListener('keyup', this._onKeyUp);
+        window.removeEventListener('mousedown', this._onMouseDown);
+        window.removeEventListener('mouseup', this._onMouseUp);
     }
 }
 
@@ -242,12 +261,104 @@ class Player {
         this.y = y;
         this.width = 32;
         this.height = 52;
+        this.vx = 0;
+        this.vy = 0;
+        this.grounded = true;
+        this.facing = 1;
+        this.landingFeedbackTimer = 0;
+    }
+
+    update(dt, input, platforms, bounds) {
+        const {
+            gravity,
+            maxFallSpeed,
+            baseMoveSpeed,
+            acceleration,
+            deceleration,
+            baseJumpVelocity
+        } = GAME_CONFIG.physics;
+
+        // 1. Horizontal input & acceleration / deceleration
+        const moveLeft = input.isDown('ArrowLeft') || input.isDown('KeyA');
+        const moveRight = input.isDown('ArrowRight') || input.isDown('KeyD');
+        const dir = (moveRight ? 1 : 0) - (moveLeft ? 1 : 0);
+
+        if (dir !== 0) {
+            this.facing = dir;
+            this.vx += dir * acceleration * dt;
+            if (Math.abs(this.vx) > baseMoveSpeed) {
+                this.vx = dir * baseMoveSpeed;
+            }
+        } else {
+            const decelStep = deceleration * dt;
+            if (Math.abs(this.vx) <= decelStep) {
+                this.vx = 0;
+            } else {
+                this.vx -= Math.sign(this.vx) * decelStep;
+            }
+        }
+
+        // 2. Jump input (keyboard or mouse click)
+        const jumpPressed =
+            input.wasJustPressed('Space') ||
+            input.wasJustPressed('ArrowUp') ||
+            input.wasJustPressed('KeyW') ||
+            input.mouseJustPressed;
+
+        if (jumpPressed && this.grounded) {
+            this.vy = baseJumpVelocity;
+            this.grounded = false;
+        }
+
+        // 3. Apply gravity
+        this.vy = Math.min(maxFallSpeed, this.vy + gravity * dt);
+
+        // 4. Horizontal movement + boundary clamping
+        this.x += this.vx * dt;
+        if (this.x < bounds.leftWall) {
+            this.x = bounds.leftWall;
+            this.vx = 0;
+        } else if (this.x + this.width > bounds.rightWall) {
+            this.x = bounds.rightWall - this.width;
+            this.vx = 0;
+        }
+
+        // 5. Vertical movement + collision-safe platform & floor landing
+        const prevY = this.y;
+        const wasGrounded = this.grounded;
+        this.y += this.vy * dt;
+        this.grounded = false;
+
+        if (this.vy >= 0) {
+            for (const plat of platforms) {
+                const overlapsX = this.x + this.width > plat.x && this.x < plat.x + plat.w;
+                if (overlapsX && prevY <= plat.y && this.y >= plat.y) {
+                    this.y = plat.y;
+                    this.vy = 0;
+                    this.grounded = true;
+                    break;
+                }
+            }
+        }
+
+        if (this.y >= bounds.floorY) {
+            this.y = bounds.floorY;
+            this.vy = 0;
+            this.grounded = true;
+        }
+
+        if (!wasGrounded && this.grounded) {
+            this.landingFeedbackTimer = 0.14;
+        }
+        if (this.landingFeedbackTimer > 0) {
+            this.landingFeedbackTimer = Math.max(0, this.landingFeedbackTimer - dt);
+        }
     }
 
     render(ctx, accentColor) {
         ctx.save();
         // High-contrast luthier silhouette so player is always clearly visible
-        ctx.fillStyle = '#f2dfc4';
+        ctx.fillStyle = this.grounded ? '#f2dfc4' : '#ffe9b8';
         ctx.fillRect(this.x, this.y - this.height, this.width, this.height);
 
         // Apron & brass tachometer badge
@@ -255,6 +366,21 @@ class Player {
         ctx.fillRect(this.x + 4, this.y - this.height + 16, this.width - 8, this.height - 20);
         ctx.fillStyle = accentColor;
         ctx.fillRect(this.x + 10, this.y - this.height + 22, 12, 8);
+
+        // Facing indicator
+        ctx.fillStyle = '#140e0a';
+        const eyeX = this.facing > 0 ? this.x + 20 : this.x + 6;
+        ctx.fillRect(eyeX, this.y - this.height + 6, 6, 5);
+
+        // Landing feedback ring
+        if (this.landingFeedbackTimer > 0) {
+            ctx.strokeStyle = accentColor;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(this.x - 6, this.y);
+            ctx.lineTo(this.x + this.width + 6, this.y);
+            ctx.stroke();
+        }
 
         // Clear outline
         ctx.strokeStyle = '#140e0a';
@@ -296,6 +422,9 @@ class WorkshopScene {
     }
 
     update(dt, state, input) {
+        // Update player movement & collision
+        this.player.update(dt, input, this.platforms, state.activeLevelConfig.bounds);
+
         // Gentle idle oscillation on the tachometer needle
         const target = state.activeLevelConfig.governor.targetRPM * 0.35;
         const wave = Math.sin(state.elapsedTime * 1.8) * 28;
